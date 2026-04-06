@@ -1,6 +1,8 @@
 import os
 import io
 import base64
+import json
+import sqlite3
 from datetime import datetime
 from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
@@ -14,13 +16,51 @@ app = Flask(__name__)
 # Enable CORS for all routes, allowing credentials
 CORS(app, resources={r"/*": {"origins": "*"}})
 
-# Dummy history store (In memory for now, in a real app use a DB)
-# In production, use a persistent database like PostgreSQL or MongoDB
-detection_history = []
+# Initialize Database
+DB_NAME = "waste_history.db"
+
+def init_db():
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS detections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT,
+            detections_json TEXT,
+            count INTEGER
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+init_db()
+
+def get_history_from_db():
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute("SELECT id, timestamp, detections_json, count FROM detections ORDER BY id DESC LIMIT 100")
+    rows = c.fetchall()
+    history = []
+    for r in rows:
+        history.append({
+            "id": r[0],
+            "timestamp": r[1],
+            "detections": json.loads(r[2]),
+            "count": r[3]
+        })
+    conn.close()
+    return history
+
+def save_to_db(detections):
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    c.execute("INSERT INTO detections (timestamp, detections_json, count) VALUES (?, ?, ?)", 
+              (timestamp, json.dumps(detections), len(detections)))
+    conn.commit()
+    conn.close()
 
 # Load YOLOv11 model
-# Assuming a standard pre-trained or a specific custom model `yolo11n.pt`. 
-# Ultralytics auto-downloads `yolo11n.pt` if it's not present.
 try:
     print("Loading YOLO model...")
     model = YOLO("yolo11n.pt") # Using nano version for faster CPU inference
@@ -30,56 +70,69 @@ except Exception as e:
     model = None
 
 def process_image_with_yolo(image_bytes):
-    # Convert image bytes to opencv format
     image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     img_array = np.array(image)
-    # OpenCV uses BGR
     img_bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
     
     if model:
-        # Run inference
         results = model(img_bgr)
         result = results[0]
         
-        # Plot results on image
         img_with_boxes = result.plot()
-        
-        # Convert back to RGB for PIL
         img_rgb = cv2.cvtColor(img_with_boxes, cv2.COLOR_BGR2RGB)
         pil_img = Image.fromarray(img_rgb)
         
-        # Extract detected classes
         detections = []
         for box in result.boxes:
             class_id = int(box.cls[0].item())
             class_name = model.names[class_id]
             confidence = float(box.conf[0].item())
+            # Map standard coco classes to waste categories
+            # Just mockup mapping for now since yolo11n is general objects
+            waste_map = {
+                "bottle": "Plastic",
+                "cup": "Plastic",
+                "fork": "Plastic",
+                "knife": "Metal",
+                "spoon": "Metal",
+                "bowl": "Glass",
+                "banana": "Organic",
+                "apple": "Organic",
+                "sandwich": "Organic",
+                "orange": "Organic",
+                "broccoli": "Organic",
+                "carrot": "Organic",
+                "hot dog": "Organic",
+                "pizza": "Organic",
+                "donut": "Organic",
+                "cake": "Organic",
+                "cell phone": "E-Waste",
+                "tv": "E-Waste",
+                "laptop": "E-Waste",
+                "mouse": "E-Waste",
+                "remote": "E-Waste",
+                "keyboard": "E-Waste",
+                "book": "Paper",
+                "paper": "Paper",
+                "scissors": "Metal",
+                "vase": "Glass"
+            }
+            mapped_class = waste_map.get(class_name, "Mixed Waste")
+            
             detections.append({
-                "class": class_name,
-                "confidence": confidence
+                "class": mapped_class,
+                "confidence": confidence,
+                "original_class": class_name
             })
             
-        # Also store to history
-        record = {
-            "id": len(detection_history) + 1,
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "detections": detections,
-            "count": len(detections)
-        }
-        detection_history.insert(0, record) # Insert at beginning
+        save_to_db(detections)
         
-        # Keep only the last 100 records
-        if len(detection_history) > 100:
-            detection_history.pop()
-        
-        # Convert to base64
         buffered = io.BytesIO()
         pil_img.save(buffered, format="JPEG")
         img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
         
         return img_str, detections
     else:
-        # Fallback if model not loaded
         buffered = io.BytesIO()
         image.save(buffered, format="JPEG")
         img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
@@ -111,7 +164,6 @@ def upload_file():
 
 @app.route("/webcam", methods=["POST"])
 def process_webcam_frame():
-    # Receive base64 encoded frame from frontend
     data = request.json
     if not data or 'image' not in data:
         return jsonify({"error": "No image data provided"}), 400
@@ -130,37 +182,39 @@ def process_webcam_frame():
 
 @app.route("/history", methods=["GET"])
 def get_history():
-    return jsonify({"history": detection_history}), 200
+    history = get_history_from_db()
+    return jsonify({"history": history}), 200
 
 @app.route("/export/excel", methods=["GET"])
 def export_excel():
-    # Flatten history for export
+    history = get_history_from_db()
     export_data = []
-    for record in detection_history:
+    for record in history:
         if record['detections']:
             for det in record['detections']:
                 export_data.append({
-                    "ID": record['id'],
+                    "ID": f"EV-{str(record['id']).zfill(4)}",
                     "Timestamp": record['timestamp'],
-                    "Class": det['class'],
-                    "Confidence": f"{det['confidence']:.2f}"
+                    "Detected Category": det['class'],
+                    "Confidence": f"{det['confidence']:.2f}",
+                    "Raw Object": det.get('original_class', 'N/A')
                 })
         else:
             export_data.append({
-                "ID": record['id'],
+                "ID": f"EV-{str(record['id']).zfill(4)}",
                 "Timestamp": record['timestamp'],
-                "Class": "None",
-                "Confidence": "N/A"
+                "Detected Category": "None",
+                "Confidence": "N/A",
+                "Raw Object": "None"
             })
             
     df = pd.DataFrame(export_data)
-    # create an excel file in memory
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
         df.to_excel(writer, index=False, sheet_name='Detections')
     output.seek(0)
     
-    return send_file(output, download_name="detection_history.xlsx", as_attachment=True)
+    return send_file(output, download_name="Ecovision_Detection_History.xlsx", as_attachment=True)
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
