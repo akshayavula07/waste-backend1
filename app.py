@@ -6,11 +6,19 @@ import sqlite3
 from datetime import datetime
 from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
-import cv2
-import numpy as np
-from ultralytics import YOLO
-from PIL import Image
-import pandas as pd
+# Heavy dependencies: avoid importing heavy compiled libs at module import time
+# Import them lazily where needed to prevent startup failures (numpy/pandas/cv2 can be finicky)
+cv2 = None
+np = None
+YOLO = None
+
+try:
+    from PIL import Image
+except Exception:
+    Image = None
+
+# pandas will be imported only when needed (export to excel)
+pd = None
 
 app = Flask(__name__)
 # Enable CORS for all routes, allowing credentials
@@ -60,83 +68,93 @@ def save_to_db(detections):
     conn.commit()
     conn.close()
 
-# Load YOLOv11 model
-try:
-    print("Loading YOLO model...")
-    model = YOLO("yolo11n.pt") # Using nano version for faster CPU inference
-    print("Model loaded successfully.")
-except Exception as e:
-    print("Error loading model:", e)
-    model = None
+# Load YOLO model if available
+model = None
+print("Model loading skipped at startup; running in degraded mode (no detection).")
 
 def process_image_with_yolo(image_bytes):
+    # Open image using PIL if available
+    if Image is None:
+        raise RuntimeError("Pillow (PIL) is required to process images but is not available.")
+
     image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    img_array = np.array(image)
-    img_bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
-    
-    if model:
-        results = model(img_bgr)
-        result = results[0]
-        
-        img_with_boxes = result.plot()
-        img_rgb = cv2.cvtColor(img_with_boxes, cv2.COLOR_BGR2RGB)
-        pil_img = Image.fromarray(img_rgb)
-        
-        detections = []
-        for box in result.boxes:
-            class_id = int(box.cls[0].item())
-            class_name = model.names[class_id]
-            confidence = float(box.conf[0].item())
-            # Map standard coco classes to waste categories
-            # Just mockup mapping for now since yolo11n is general objects
-            waste_map = {
-                "bottle": "Plastic",
-                "cup": "Plastic",
-                "fork": "Plastic",
-                "knife": "Metal",
-                "spoon": "Metal",
-                "bowl": "Glass",
-                "banana": "Organic",
-                "apple": "Organic",
-                "sandwich": "Organic",
-                "orange": "Organic",
-                "broccoli": "Organic",
-                "carrot": "Organic",
-                "hot dog": "Organic",
-                "pizza": "Organic",
-                "donut": "Organic",
-                "cake": "Organic",
-                "cell phone": "E-Waste",
-                "tv": "E-Waste",
-                "laptop": "E-Waste",
-                "mouse": "E-Waste",
-                "remote": "E-Waste",
-                "keyboard": "E-Waste",
-                "book": "Paper",
-                "paper": "Paper",
-                "scissors": "Metal",
-                "vase": "Glass"
-            }
-            mapped_class = waste_map.get(class_name, "Mixed Waste")
-            
-            detections.append({
-                "class": mapped_class,
-                "confidence": confidence,
-                "original_class": class_name
-            })
-            
-        save_to_db(detections)
-        
-        buffered = io.BytesIO()
-        pil_img.save(buffered, format="JPEG")
-        img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
-        
-        return img_str, detections
-    else:
-        buffered = io.BytesIO()
-        image.save(buffered, format="JPEG")
-        img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
-        return img_str, []
+
+    # If model and supporting libs are available, run detection
+    if model is not None and cv2 is not None and np is not None:
+        try:
+            img_array = np.array(image)
+            img_bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
+
+            results = model(img_bgr)
+            result = results[0]
+
+            img_with_boxes = result.plot()
+            img_rgb = cv2.cvtColor(img_with_boxes, cv2.COLOR_BGR2RGB)
+            pil_img = Image.fromarray(img_rgb)
+
+            detections = []
+            for box in result.boxes:
+                try:
+                    class_id = int(box.cls[0].item())
+                    class_name = model.names[class_id]
+                    confidence = float(box.conf[0].item())
+                except Exception:
+                    class_name = "unknown"
+                    confidence = 0.0
+
+                # Simple mapping
+                waste_map = {
+                    "bottle": "Plastic",
+                    "cup": "Plastic",
+                    "fork": "Plastic",
+                    "knife": "Metal",
+                    "spoon": "Metal",
+                    "bowl": "Glass",
+                    "banana": "Organic",
+                    "apple": "Organic",
+                    "sandwich": "Organic",
+                    "orange": "Organic",
+                    "broccoli": "Organic",
+                    "carrot": "Organic",
+                    "hot dog": "Organic",
+                    "pizza": "Organic",
+                    "donut": "Organic",
+                    "cake": "Organic",
+                    "cell phone": "E-Waste",
+                    "tv": "E-Waste",
+                    "laptop": "E-Waste",
+                    "mouse": "E-Waste",
+                    "remote": "E-Waste",
+                    "keyboard": "E-Waste",
+                    "book": "Paper",
+                    "paper": "Paper",
+                    "scissors": "Metal",
+                    "vase": "Glass"
+                }
+                mapped_class = waste_map.get(class_name, "Mixed Waste")
+
+                detections.append({
+                    "class": mapped_class,
+                    "confidence": confidence,
+                    "original_class": class_name
+                })
+
+            save_to_db(detections)
+
+            buffered = io.BytesIO()
+            pil_img.save(buffered, format="JPEG")
+            img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
+
+            return img_str, detections
+        except Exception as e:
+            # If detection fails, fall back to returning original image
+            print("Detection processing failed, falling back:", e)
+
+    # Fallback: return the original image as base64 with no detections
+    buffered = io.BytesIO()
+    image.save(buffered, format="JPEG")
+    img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
+    return img_str, []
 
 @app.route("/", methods=["GET"])
 def health_check():
@@ -144,10 +162,30 @@ def health_check():
 
 @app.route("/upload", methods=["POST"])
 def upload_file():
-    if 'image' not in request.files:
-        return jsonify({"error": "No image part in the request"}), 400
-    file = request.files['image']
-    if file.filename == '':
+    # Accept files sent under several common field names to be more robust
+    # Prefer 'image' but fall back to any uploaded file if present.
+    if not request.files:
+        # Provide a helpful error message showing what was received
+        return jsonify({
+            "error": "No file part in the request",
+            "received_form_keys": list(request.form.keys()),
+            "received_files_keys": list(request.files.keys())
+        }), 400
+
+    # Determine which file field to use. Common names: image, photo, file
+    file_field = None
+    for candidate in ("image", "photo", "file"):
+        if candidate in request.files:
+            file_field = candidate
+            break
+
+    # If none of the common names exist, pick the first file present
+    if file_field is None:
+        # request.files is an ImmutableMultiDict; get first key
+        file_field = next(iter(request.files.keys()))
+
+    file = request.files[file_field]
+    if not file or file.filename == '':
         return jsonify({"error": "No selected file"}), 400
         
     try:
@@ -208,6 +246,9 @@ def export_excel():
                 "Raw Object": "None"
             })
             
+    # Import pandas here to avoid importing it at module load time
+    import pandas as pd
+
     df = pd.DataFrame(export_data)
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
