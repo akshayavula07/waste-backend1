@@ -6,12 +6,9 @@ import sqlite3
 from datetime import datetime
 from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
-# Heavy dependencies: avoid importing heavy compiled libs at module import time
-# Import them lazily where needed to prevent startup failures (numpy/pandas/cv2 can be finicky)
-cv2 = None
-np = None
-YOLO = None
-
+import cv2
+import numpy as np
+from ultralytics import YOLO
 try:
     from PIL import Image
 except Exception:
@@ -68,9 +65,13 @@ def save_to_db(detections):
     conn.commit()
     conn.close()
 
-# Load YOLO model if available
-model = None
-print("Model loading skipped at startup; running in degraded mode (no detection).")
+# Load YOLO model
+try:
+    model = YOLO('yolo11n.pt')
+    print("YOLO11 Model loaded successfully.")
+except Exception as e:
+    model = None
+    print("Failed to load YOLO model:", e)
 
 def process_image_with_yolo(image_bytes):
     # Open image using PIL if available
