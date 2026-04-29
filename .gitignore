@@ -1,0 +1,6 @@
+serviceAccountKey.json
+venv/
+__pycache__/
+*.pyc
+.env
+waste_history.db

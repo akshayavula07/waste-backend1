@@ -2,7 +2,6 @@ import os
 import io
 import base64
 import json
-import sqlite3
 from datetime import datetime
 from collections import Counter
 
@@ -14,11 +13,13 @@ import numpy as np
 from ultralytics import YOLO
 from PIL import Image
 
+import firebase_admin
+from firebase_admin import credentials, firestore
+
 app = Flask(__name__)
 CORS(app)
 
 # ---------------------- CONFIG ----------------------
-DB_NAME = "waste_history.db"
 
 if not os.path.exists("static"):
     os.makedirs("static")
@@ -53,50 +54,72 @@ WASTE_MAP = {
     "diaper": "Mixed Waste", "mask": "Mixed Waste", "shoe": "Mixed Waste"
 }
 
-# ---------------------- DB ----------------------
+# ---------------------- DB (FIREBASE) ----------------------
 def init_db():
-    conn = sqlite3.connect(DB_NAME)
-    c = conn.cursor()
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS detections (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT,
-            detections_json TEXT,
-            count INTEGER
-        )
-    ''')
-    conn.commit()
-    conn.close()
+    if not firebase_admin._apps:
+        try:
+            # For Render deployment, read credentials from environment variable
+            if os.environ.get("FIREBASE_SERVICE_ACCOUNT"):
+                service_account_info = json.loads(os.environ.get("FIREBASE_SERVICE_ACCOUNT"))
+                cred = credentials.Certificate(service_account_info)
+            else:
+                # For Local Development
+                key_path = "serviceAccountKey.json"
+                if os.path.exists(key_path):
+                    cred = credentials.Certificate(key_path)
+                else:
+                    print("WARNING: Firebase credentials not found! Database operations will be disabled.")
+                    return None
+            
+            firebase_admin.initialize_app(cred)
+            print("Firebase initialized successfully")
+        except Exception as e:
+            print("Firebase initialization error:", e)
+            return None
 
-init_db()
+    try:
+        return firestore.client()
+    except Exception as e:
+        print("Firestore client error:", e)
+        return None
+
+db = init_db()
 
 def save_to_db(detections):
-    conn = sqlite3.connect(DB_NAME)
-    c = conn.cursor()
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    c.execute(
-        "INSERT INTO detections (timestamp, detections_json, count) VALUES (?, ?, ?)",
-        (timestamp, json.dumps(detections), len(detections))
-    )
-    conn.commit()
-    conn.close()
+    if db is None:
+        print("DB is None, skip saving.")
+        return
+    try:
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        doc_ref = db.collection('history').document()
+        doc_ref.set({
+            'timestamp': timestamp,
+            'detections': detections,
+            'count': len(detections),
+            'timestamp_val': firestore.SERVER_TIMESTAMP
+        })
+    except Exception as e:
+        print("Error saving to Firebase:", e)
 
 def get_history_from_db():
-    conn = sqlite3.connect(DB_NAME)
-    c = conn.cursor()
-    c.execute("SELECT id, timestamp, detections_json, count FROM detections ORDER BY id DESC LIMIT 100")
-    rows = c.fetchall()
-    conn.close()
-
-    history = []
-    for r in rows:
-        history.append({
-            "id": r[0],
-            "timestamp": r[1],
-            "detections": json.loads(r[2]),
-            "count": r[3]
-        })
-    return history
+    if db is None:
+        return []
+    try:
+        # Fetch latest 100 scans, ordered by time
+        docs = db.collection('history').order_by('timestamp', direction=firestore.Query.DESCENDING).limit(100).stream()
+        history = []
+        for doc in docs:
+            data = doc.to_dict()
+            history.append({
+                "id": doc.id,
+                "timestamp": data.get("timestamp", ""),
+                "detections": data.get("detections", []),
+                "count": data.get("count", 0)
+            })
+        return history
+    except Exception as e:
+        print("Error fetching from Firebase:", e)
+        return []
 
 # ---------------------- LOAD MODEL ----------------------
 try:
